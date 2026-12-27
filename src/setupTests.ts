@@ -5,6 +5,12 @@
 import '@testing-library/jest-dom/extend-expect';
 import { vi } from 'vitest';
 
+vi.mock('@capacitor/app', () => ({
+  App: {
+    addListener: vi.fn().mockResolvedValue({ remove: vi.fn() }),
+  },
+}));
+
 vi.mock('./services/voice', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./services/voice')>();
   return {
