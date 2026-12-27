@@ -9,6 +9,7 @@ import {
   setLastPremiumVoiceError,
   synthesizeElevenLabsSpeech,
 } from './elevenLabs';
+import { App } from '@capacitor/app';
 import { Capacitor } from '@capacitor/core';
 import { Keyboard } from '@capacitor/keyboard';
 import {
@@ -64,6 +65,8 @@ let nativePlaybackDurationMs = 0;
 let nativePlaybackEndResolve: (() => void) | null = null;
 let userPausedPlayback = false;
 let mediaSessionBootstrapped = false;
+let appInBackground = false;
+let backgroundKeepaliveGeneration = 0;
 
 function useNativeBufferPlayback(): boolean {
   // BufferSource playback is unreliable in iOS WKWebView.
@@ -167,7 +170,51 @@ function markAudioProgress(audio: HTMLAudioElement): void {
   }
 }
 
+function isAppInBackground(): boolean {
+  if (appInBackground) return true;
+  return typeof document !== 'undefined' && document.visibilityState === 'hidden';
+}
+
+function shouldMaintainBackgroundPlayback(): boolean {
+  if (userPausedPlayback) return false;
+  rehydrateSavedPlaybackFromSession();
+  if (!savedPlayback) return false;
+  const session = getTodayViewSession();
+  return Boolean(session.voicePracticeActive || activeText || unlimitedLoop);
+}
+
+function kickBackgroundPlayback(): void {
+  if (!shouldMaintainBackgroundPlayback()) return;
+
+  resumeSpeakingIfInterrupted();
+  void getAudioContext().resume().catch(() => {});
+
+  if (activeAudio && !activeAudio.ended && activeAudio.paused) {
+    void activeAudio.play().catch(() => {});
+  }
+}
+
+function scheduleBackgroundPlaybackKeepalive(): void {
+  if (!shouldMaintainBackgroundPlayback()) return;
+
+  const generation = (backgroundKeepaliveGeneration += 1);
+  kickBackgroundPlayback();
+
+  [50, 150, 400, 900].forEach((delayMs) => {
+    window.setTimeout(() => {
+      if (generation !== backgroundKeepaliveGeneration) return;
+      if (!isAppInBackground()) return;
+      kickBackgroundPlayback();
+    }, delayMs);
+  });
+}
+
 function isPlaybackStalled(): boolean {
+  // iOS often pauses HTML audio when the WebView backgrounds; that is not a stall.
+  if (isAppInBackground() && activeAudio && !activeAudio.ended && activeAudio.paused) {
+    return false;
+  }
+
   if (useNativeBufferPlayback() && activeBufferSource) {
     const ctx = audioContext;
     if (ctx?.state === 'suspended') return true;
@@ -502,10 +549,38 @@ export function initVoicePlaybackGuard(): void {
   }
 
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible') {
-      ensurePlaybackContinues();
+    const hidden = document.visibilityState === 'hidden';
+    appInBackground = hidden;
+    if (hidden) {
+      scheduleBackgroundPlaybackKeepalive();
+      return;
     }
+    backgroundKeepaliveGeneration += 1;
+    ensurePlaybackContinues();
   });
+
+  if (Capacitor.isNativePlatform()) {
+    void App.addListener('appStateChange', ({ isActive }) => {
+      appInBackground = !isActive;
+      if (isActive) {
+        backgroundKeepaliveGeneration += 1;
+        ensurePlaybackContinues();
+        return;
+      }
+      scheduleBackgroundPlaybackKeepalive();
+    });
+
+    void App.addListener('pause', () => {
+      appInBackground = true;
+      scheduleBackgroundPlaybackKeepalive();
+    });
+
+    void App.addListener('resume', () => {
+      appInBackground = false;
+      backgroundKeepaliveGeneration += 1;
+      ensurePlaybackContinues();
+    });
+  }
 }
 
 function attachPlaybackResumeHandler(audio: HTMLAudioElement, generation: number): () => void {
@@ -514,7 +589,12 @@ function attachPlaybackResumeHandler(audio: HTMLAudioElement, generation: number
     window.setTimeout(() => {
       if (!isActiveGeneration(generation) || activeAudio !== audio || audio.ended) return;
       if (userPausedPlayback) return;
-      if (audio.paused) resumeSpeakingIfInterrupted();
+      if (audio.paused) {
+        resumeSpeakingIfInterrupted();
+        if (isAppInBackground()) {
+          scheduleBackgroundPlaybackKeepalive();
+        }
+      }
     }, 50);
   };
 
